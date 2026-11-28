@@ -16,13 +16,17 @@
   "type": "commonjs",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "build": "tsc -p backend",
+    "prestart": "npm run build",
+    "start": "node --enable-source-maps dist/backend/index.js"
   },
   "dependencies": {
     "express": "^5.3.0",
     "node-pg-migrate": "^9.0.0"
   },
   "devDependencies": {
+    "@types/express": "^5.0.6",
     "@types/node": "^26.6.11",
     "typescript": "^7.0.2"
   }
