@@ -203,7 +203,56 @@ Not output: type-1 pending pivots, invalidated or dead type-2 candidates, merge 
 - [ ] Define the evaluation metric before tuning: reaction rate at levels vs randomly placed lines, walk-forward
 - [ ] Later: invalidation and clean-up rules for stored levels of both types, and a `broken` state for confirmed type 2
 
+## Decisions (Nov 30, 2026)
+
+Resolved after review of this spec and `specs/1_level_identification_logic_and_cron.md`. **Where these conflict with earlier sections, these win.**
+
+### Data and scheduling
+
+- **Provider:** Twelve Data, **bid** prices, returned as strings and parsed to integer points without floats. Scale is 5 decimals, shared by all instruments (EUR/USD, GBP/USD). Instruments are fixed in code for now.
+- **Bars:** every timeframe (15m, 1h, 4h) is fetched separately from Twelve Data with explicit `start_time`/`end_time`, in one request per instrument and timeframe. Results are filtered locally: only closed, in-window (07:00–19:00 UTC) bars on trading days are stored. No 4h or 1h aggregation from smaller bars.
+- **Out-of-window bars are not stored and do not feed ATR** (overrides "ATR computed over all bars"). ATR uses in-window bars only. At a day gap, true range uses the previous stored bar's close: `max(high, prevClose) − min(low, prevClose)`.
+- **Weekends and holidays** are dropped everywhere, ATR included. Crons do nothing on weekends (and holidays, once a calendar is chosen).
+- **Lookback:** counted in trading days, and the current partial day counts as one of them.
+- **Warm-up:** `WARMUP_BARS` = `ATR_PERIOD + 10` = 24 in-window bars, counted separately, before the first lookback bar.
+- **Fetch:** always from the last stored bar to now. If nothing is stored, fetch the full lookback plus warm-up.
+- **Schedule:** 07:05 (fetch only), 11:05, 15:05, 19:05 UTC (fetch and compute). Unclosed bars are dropped.
+- **Failures:** errors go to a `logs` table (tag `error`, message, code, raw details). A Postgres advisory lock prevents overlapping runs.
+- **Transactions:** one transaction per run per instrument, covering all timeframes.
+- **Bar pruning:** none for now.
+
+### Detection and state
+
+- **ATR at pivot** includes the pivot bar's own true range. `atrAtPivot` is rounded to whole points, and thresholds are `ceil(k × atrAtPivot)`.
+- **All boundaries are inclusive:** extension, retest zone, confirmation, invalidation and merge distance.
+- **State model:** confirmed levels are immutable once stored. Pending pivots and type-2 candidates are **not stored**. Each run replays the stored bars of the lookback window to rebuild them. Fresh levels are matched to stored ones by (symbol, timeframe, pivotTime, price) and are not written twice. Break checks and type-2 candidates for stored levels whose pivot left the window are replayed over the window bars too. Small differences between runs, such as new levels with older pivot times as the window slides, are accepted.
+- **Pivot search:** "since the previous confirmed low pivot" counts from the low pivot's **bar**, not its confirmation bar.
+- **Same-bar conflict:** if a bar meets the confirmation threshold, the candidate is confirmed and that bar's higher high (or lower low) is ignored.
+- **Equal extremes:** an equal high (or low) does not replace the candidate. Only a strictly higher high (lower low) replaces it.
+- **Two detectors run in parallel** (5 ATR and 3 ATR) with no de-duplication. A broken type-1 level hands off its own type-2 candidate, and a 3-ATR swing at the same pivot is tracked separately.
+- **Breakout:** the run of closes does not slide. If neither of the first 2 closes beyond the level reaches the 1 × ATR extension, the breakout fails and **the level is void for that direction**:
+  - a type-2 candidate dies and can never be a candidate again in that direction;
+  - a type-1 level stays `confirmed` and in output, but can never be broken or become a type-2 candidate in that direction.
+- **Retest** can only happen after the breakout is complete (after the 2nd close).
+- **Invalidation** applies in both `broken_waiting_retest` and `retesting`. Penetration (1.5 × ATR) applies in both. The consecutive-close count starts only after the retest.
+- **Dead candidates** of any origin can never be candidates again in the same direction.
+- **Opposite-direction candidate:** measured from the original pivot price, using the original pivot's ATR. Its `pivotTime` is the close time of the first bar that closes at or beyond 3 × ATR from the original price in the opposite direction. It is dropped if the original confirms. It continues if the original dies or is invalidated.
+- **Candidates are never output.** The API returns only stored levels, with type-1 statuses `confirmed`/`broken` and type-2 status `confirmed`. Unbroken 3-ATR swings are never output.
+- **Timestamps:** `pivotTime` and `confirmedTime` are bar **close** times.
+
+### Merging
+
+- Merges apply to every level that was ever confirmed, including `broken` type-1 levels.
+- When a broken type-1 level's type-2 candidate confirms, it becomes a separate type-2 level. That level then merges with its parent type-1 level under the mixed rule.
+- **Every mixed merge creates a new dual-tagged row** (`types: ["type1","type2"]`, status `confirmed`). Price, pivotTime, atrAtPivot and direction come from the winner. `confirmedTime` is the close time of the last bar processed in the run. Both source rows are deleted. This replaces "losers are dropped with all their tags" for mixed merges.
+- There is no cluster entity. Within each step (type 1 vs type 1, type 2 vs type 2, mixed), the **closest pair within `MERGE_ATR` merges first**. Merging repeats until no pair is within range. The mixed rule also uses `MERGE_ATR`.
+- Merge losers are not tombstoned. If re-detected, they merge again.
+- Type-2 levels have no role or direction field.
+- Levels are not cleaned up in v1. They may pile up past the 2–5 target.
+
 ## Open points
+
+All five are resolved by the Decisions section above: 1 is accepted (identity is symbol, timeframe, pivotTime, price), 2 and 3 are handled by replaying window bars each run instead of storing candidate state, 4 is noted, and 5 is dropped.
 
 These came out of writing the spec. Each has a proposed default you can accept or change.
 
